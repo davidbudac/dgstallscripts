@@ -53,6 +53,8 @@ sh/collect.sh list -s "2026-11-01" "2026-11-30" > cmds.sh
 # cmds.sh holds the standby commands, then the primary commands, then the report commands
 ```
 
+To be told of each new episode as it happens, with its report attached, run `sh/monitor.sh` from cron on the primary every hour (see [Monitoring every hour](#monitoring-every-hour)).
+
 ## What the report shows
 
 The page has two panes, chosen with the **Report** and **Hand-over** tabs at the top, the sidebar or the address (`#handover` opens the hand-over pane; a link to something in the other pane switches pane first). The Report pane is the default and lists the charts first (the timeline, the sequence, the waits, the active sessions by wait event, the baseline, the day-and-hour view, the listener, standby receive and sampler charts), then the findings (Signals, Explanations, Before the next occurrence, Coverage, Episodes side by side), the logs and the configuration and hosts. The hand-over texts are in their own pane, last in the table. Captions and notes are kept to the source, the unit and the counts of the data: explanations of method are in this README, not on the page. Printing prints the pane that is shown; the Reading disclosures open for the printout.
@@ -130,6 +132,7 @@ The page analyses one set at a time, exactly as a report built from that pair al
   `no -a` (AIX), `chronyc tracking`, `ntpq -p`, `timedatectl`, `lssrc -s xntpd` (AIX), `LC_ALL=C S_TIME_FORMAT=ISO sar -n ETCP|TCP|DEV|EDEV -f <daily file>` (Linux; `collect.sh list` runs `sar -f <daily file>` for the banner date only),
   `find`, `touch -t` on a temporary file, `uname`, `hostname`, `date`. Files are written to the current directory and `/tmp`. Nothing is installed, configured or left running:
   `collect.sh` never starts the sampler.
+- **`sh/monitor.sh` is the exception.** It is not read-only: it keeps its state, bundles, reports and a log under `WORK_DIR`, writes the standby bundle on the standby until it has been copied, connects to the standby with `ssh` and `scp`, and sends mail. See [Monitoring every hour](#monitoring-every-hour).
 - The heaviest step is reading the alert log through `v$diag_alert_ext`: one pass for the "earlier occurrences" history and one for its coverage record, both limited to the last
   `-d` days (the lines that end an UNSYNCHRONIZED period, the `alsync` records, ride the same two passes). Use `-d 7` to shorten it on a large alert log. The commit-wait, sampler-gap and transport-sample records add six statements over ASH (the in-memory view or the AWR copy,
   whichever covers the window), `lfs_by` two more and `aas` two more (the events per minute, and their count); the baseline adds three over `dba_hist_event_histogram` and `dba_hist_snapshot` (`-b 0` leaves it out); `wl_hist` adds two over `dba_hist_sysmetric_summary`; the scheduled activity adds two small ones each over
@@ -262,6 +265,51 @@ Every collect command carries `-d <days>` when its history must reach further ba
 
 N episodes mean N full collections on each host (about half a minute each); `list` itself collects nothing. Discovery reads the alert log of the host it runs on: run it on the primary, or on a standby with `-a <text alert log>` (a mounted standby cannot read `v$diag_alert_ext`).
 
+### Monitoring every hour
+
+`sh/monitor.sh -f <config>` runs from cron on the **primary**, looks for new episodes, collects both sides of each one (the standby over ssh), and mails you the report. When there is no new episode it sends no mail.
+
+```sh
+cp monitor.conf.example $HOME/dgr_monitor.conf     # fill in MAIL_TO, STANDBY_HOST, STANDBY_DIR, STANDBY_ENV and the database environment
+ssh -o BatchMode=yes standby-host.example.com true # must succeed without a password, as the user cron runs as
+sh sh/monitor.sh -f $HOME/dgr_monitor.conf; tail $HOME/dgr_monitor/monitor.log   # one run by hand first
+crontab -e
+5 * * * * sh /home/oracle/dgstallscripts/sh/monitor.sh -f /home/oracle/dgr_monitor.conf >> /home/oracle/dgr_monitor.cron.log 2>&1
+```
+
+What each run does:
+
+1. `collect.sh list -s` over the last `LOOKBACK_HOURS` (6) hours of the primary's alert log.
+2. **New** means the first line of the episode comes after the *watermark* (the end of the last episode already handled, in `WORK_DIR/watermark`). An episode that starts before the lookback and continues into it reappears with a later first line. That line is at or before the watermark, so it is not mailed again, and the watermark moves on to its end. The same holds while an outage goes on for hours.
+3. **Settled** means nothing can still change the episode:
+   - 15 minutes have passed since its last line (or its return to `SYNCHRONIZED`), and its suggested window has ended;
+   - and the destination is back to `SYNCHRONIZED`, or 65 minutes have passed since the first line. A return after the first hour would only shorten the window to 30 minutes after the first line.
+   - An episode whose window was already shortened (it has gone on for more than an hour) is settled once that window has ended.
+
+   An episode that has not settled is left for the next run, so a report never misses the return of its episode. The cost is time. With hourly runs, an episode that returned is mailed 15 to 75 minutes after its return. One whose destination stays unsynchronized is mailed one to two hours after its first line, with "no return to SYNCHRONIZED found in the log". Episodes of more than an hour get the 30-minute window of `collect.sh list`, as noted in the mail; widen it by hand with `collect.sh` if you need the rest.
+4. For each new, settled episode, with `-N` on both sides (no live `ping` or `netstat`: at collection time they say nothing about an episode that has already ended):
+   - `ssh` to the standby runs `collect.sh standby` there. `scp` copies the bundle back, and it is removed on the standby.
+   - `collect.sh -c <standby bundle> primary` runs here.
+   - `make_report.sh` builds the report.
+   - If the standby cannot be reached or its collection fails, the report holds the primary side only, and the mail says why.
+5. One mail per run:
+   - Subject: the host, the SID and the first line of the episode.
+   - Body: each episode as `collect.sh list` describes it (lines, return, window, which sources of this host still hold it), plus the paths of the bundles and the report.
+   - Attachment: the report (one episode), or one report holding every episode of the run (a selector at its top switches between them).
+   - A report bigger than `MAX_ATTACH_KB` is not attached; the mail says where it is.
+   - The watermark moves only after the mail was handed to the mailer, so a failed mail is sent by the next run.
+
+**Mail.** `MAIL_METHOD=auto` sends with `mailx -s ... -a <report>` on Linux. On AIX, whose `mailx` cannot attach a file, it builds a MIME message and passes it to `sendmail -oi`, encoding the report with `base64`, `openssl base64` or `perl`. Without `sendmail` it falls back to `uuencode` through `mailx`. Set `MAIL_METHOD` to choose one.
+
+**When the alert log cannot be read.** If `collect.sh list` fails (the database is down, or a switchover made this host the standby), you get one mail saying so, and one more when it works again, not one per hour. After a switchover, move the cron line to the new primary.
+
+**What it writes.** Unlike the collector, the monitor writes:
+
+- On the primary, under `WORK_DIR` (`$HOME/dgr_monitor`): the watermark, a lock directory (`.lock`; one run at a time, and a lock left by a run that is gone is taken over), `monitor.log`, and for each episode its bundles, report and `collect_<window>.log`. The bundles, reports and collect logs are removed after `KEEP_DAYS` (30) days.
+- On the standby: the bundle under `STANDBY_WORK` (`<STANDBY_DIR>/monitor`) until it has been copied.
+
+The first run mails the settled episodes of its lookback. To start without them, write the current time to `WORK_DIR/watermark` first (`date '+%Y-%m-%d %H:%M:%S' > $HOME/dgr_monitor/watermark`).
+
 ### Network evidence and clock state
 
 When `-p` is not given, `collect.sh` derives the peer for the 10 s `ping` / `netstat` check (so it sends ICMP to an address you did not type; `-p` overrides it) and records how (`net.via`): on the primary from the destination descriptor (`v$archive_dest` alias -> `tnsnames.ora` under `$TNS_ADMIN` or
@@ -278,6 +326,7 @@ Start it yourself (`nohup sh net_sampler.sh 198.51.100.12 1526 5 /var/tmp/net_sa
 
 The scripts use only commands the existing ones already used, but nothing below has been run on AIX: `netstat -an` / `netstat -s` parsing (the AIX address form `ip.port` and the "data packets ... retransmitted" lines), the `ping` output form,
 `no -a` values (`tcp_keepidle` and `tcp_keepintvl` are in half seconds per the AIX documentation), `ntpq -p` and `lssrc -s xntpd`, the `-W` option of `ping` (the sampler adds it on Linux only), and `date +%z` for the sampler's UTC offset.
+The mail of `sh/monitor.sh` on AIX (a MIME message to `sendmail`, the report base64-encoded) is checked against stubs only. So are its mail on Linux and its ssh/scp to the standby: run it once by hand and check that the mail arrives with the report attached (some mail gateways strip `.html` attachments).
 AIX has no network history by default, so the `sar` records are `skipped` there; `getent` is not on AIX, so an endpoint's host name is not resolved to an address (the `ep` note says so). On AIX with RAC, as everywhere, only one instance is read.
 
 ## How the report states its claims
@@ -366,10 +415,11 @@ in the current directory. `history_days` (default 30) sets how far back section 
 ```
 sh/collect.sh            collect one host's data into a bundle for the report; `collect.sh list` finds past incidents
 sh/make_report.sh        build the HTML report from bundles (default: ./dgr_*.jsonl)
+sh/monitor.sh            optional, from cron on the primary: finds new episodes, collects both sides, mails the report (configured by monitor.conf.example)
 sh/net_sampler.sh        optional: one line per interval of ping, TCP retransmits and Send-Q, for the next occurrence
 sh/dglib.sh              awk fragments shared by collect.sh and alert_log_scan.sh: the history pattern list, date arithmetic
 docs/bundle-format.md    the bundle format (record types, times, commit-wait and sampler-gap records, coverage records, phase-3 records, who-waited / workload-history / activity records, v1 vs v2)
-tests/                   test harness and fixture generator: sh tests/run.sh (see Tests below); tests/wording.py checks the hand-over texts; tests/sets.sh checks reports of several episodes
+tests/                   test harness and fixture generator: sh tests/run.sh (see Tests below); tests/wording.py checks the hand-over texts; tests/sets.sh checks reports of several episodes; tests/monitor.sh checks sh/monitor.sh
 report/template.html     the report page (make_report.sh inserts the data)
 sql/json_primary.sql     report data, primary (called by collect.sh)
 sql/json_standby.sql     report data, standby (called by collect.sh)
@@ -421,5 +471,6 @@ a file of another month, a restart line), clock-tool fallbacks, the derived peer
 SQL files and `sh/dglib.sh` carry the same history pattern list.
 `sh tests/sets.sh` (`tests/run.sh` runs it too) checks reports that hold several collection windows: a report of three pairs with different windows, given in a mixed order, shows for each `?ep=n` exactly the claims and hand-over texts of that pair alone (the golden files above), no query or an invalid one shows episode 1, `?ep=2#handover` opens the hand-over pane of episode 2, the selector lists the windows in order with the shown row marked and the others linked, a pair whose windows differ by a minute is one set without a selector, overlapping windows are two sets, a standby bundle joins the primary bundle of its window (the same header window first, then the most overlap in UTC, also for hosts with different UTC offsets), no JavaScript error, and `make_report.sh` says on stderr that it holds several windows and builds the same page under `sh` and `dash`.
 `tests/gate.sh <out prefix> <primary bundle> <standby bundle>` renders one report in headless Chrome (`GATE_HASH=#handover` opens it on that address) and writes the DOM and the derived claims; `tests/extract.py <dom> [--net | --ticket | --parts | --cards | --aas | --facts | --ui | --captions | --order | --readings | --sets | --delivered copy|dl net|ticket]` prints the two hand-over texts, the newer sections, the cards, what hovering the active-sessions chart logged, the facts list, the log of the button, tab and link clicks, the card captions with their length, the sections in document order, the Reading disclosures, the episode selector, or what Copy and Download .txt delivered.
+`tests/monitor.sh` (run by `tests/run.sh`) runs `sh/monitor.sh` under `sh` and `dash` with stubs for `ssh`, `scp`, `mailx`, `sendmail` and `uname` on a controlled `PATH`. It covers no episode, an episode that has not settled, one that has not returned yet, the single mail of a settled episode (its body and attached report), no second mail, a lookback that cuts through a mailed episode, an outage of hours mailed once, several episodes in one mail and one report, a standby that cannot be reached, no standby, a failed mail retried, a failing `collect.sh list` (one mail, then one when it works again), the AIX MIME message (parsed, the attachment decoded), and the lock.
 `SQLPLUS=/path/to/sqlplus` makes `collect.sh` use another sqlplus binary. `UPDATE=1 sh tests/run.sh` rewrites the
 expected collector output and claim files (`tests/expected/`) after an intended change: look at the diff before keeping it.

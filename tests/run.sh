@@ -28,6 +28,7 @@
 #                  the standby side, the text alert log path of alsync, caps; lints of the SQL files (every &variable defined, no blank line in a statement, a cov record per record type,
 #                  the sync pattern equal in the SQL files and sh/dglib.sh)
 #   lint           the shell scripts stay POSIX sh / POSIX awk
+#   monitor        sh/monitor.sh with stubbed ssh, scp, mailx and sendmail (tests/monitor.sh): settling, the watermark, one mail per run, failures
 # python3 is needed for the format and render tests; the render tests skip with a message when Chrome is missing.
 # No database is needed: collect.sh is pointed at a missing or stub sqlplus with SQLPLUS=. The host tools never come from the machine running the tests:
 # collect.sh runs with a PATH made of links to the basic utilities plus the stubs of tests/fixtures/host (see mkhost), and DGR_NOW fixes the clock.
@@ -1686,7 +1687,7 @@ hasf "$W/als2.out" '2026-11-06T20:38:07 LGWR (PID:4242): ORA-16198' "alert_log_s
 
 # ---------------------------------------------------------------- lint
 LB=
-for f in "$R"/sh/*.sh "$T/run.sh" "$T/gate.sh" "$T/fixtures/bin/sqlplus"; do
+for f in "$R"/sh/*.sh "$T/run.sh" "$T/gate.sh" "$T/monitor.sh" "$R/monitor.conf.example" "$T/fixtures/bin/sqlplus"; do
   if sh -n "$f" 2>/dev/null && { [ -z "$DASH" ] || "$DASH" -n "$f" 2>/dev/null; }; then :; else LB=1; fail "lint: $(basename "$f") does not parse under sh${DASH:+ and dash}"; fi
 done
 [ -n "$LB" ] || pass "lint: every script parses under sh${DASH:+ and dash}"
@@ -1702,6 +1703,12 @@ sh "$T/sets.sh" > "$W/sets.out" 2>&1; src=$?
 sed '/^$/d; /^[0-9]* passed, /d' "$W/sets.out"
 sf=$(grep -c '^FAIL  ' "$W/sets.out"); PASS=$((PASS + $(grep -c '^ok  ' "$W/sets.out"))); NFAIL=$((NFAIL + sf)); NSKIP=$((NSKIP + $(grep -c '^skip  ' "$W/sets.out")))
 [ "$src" -eq 0 ] || [ "$sf" -gt 0 ] || fail "episodes: tests/sets.sh exited with status $src and no FAIL line"
+
+# ---------------------------------------------------------------- monitor.sh: the hourly watch (tests/monitor.sh; its ok / FAIL / skip lines are counted here)
+sh "$T/monitor.sh" > "$W/mon.out" 2>&1; mrc=$?
+sed '/^$/d; /^[0-9]* passed, /d' "$W/mon.out"
+mf=$(grep -c '^FAIL  ' "$W/mon.out"); PASS=$((PASS + $(grep -c '^ok  ' "$W/mon.out"))); NFAIL=$((NFAIL + mf)); NSKIP=$((NSKIP + $(grep -c '^skip  ' "$W/mon.out")))
+[ "$mrc" -eq 0 ] || [ "$mf" -gt 0 ] || fail "monitor: tests/monitor.sh exited with status $mrc and no FAIL line"
 
 echo
 echo "$PASS passed, $NFAIL failed, $NSKIP skipped"

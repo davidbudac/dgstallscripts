@@ -1,0 +1,47 @@
+# Configuration of sh/monitor.sh. Copy it (cp monitor.conf.example $HOME/dgr_monitor.conf), fill it in, then add the cron line of the README.
+# The file is read by the shell: VAR=value lines, quotes around values with spaces. Only MAIL_TO is required.
+
+# The database environment. cron starts with almost nothing set; set what sqlplus needs here (or source your own env file).
+export ORACLE_SID=CDB1
+export ORACLE_HOME=/u01/app/oracle/product/19.0.0/dbhome_1
+export PATH=$ORACLE_HOME/bin:/usr/bin:/bin:/usr/sbin
+# . /home/oracle/cdb1.env
+# With oraenv instead: cron's PATH lacks /usr/local/bin, where oraenv finds dbhome, so put it first:
+# export PATH=/usr/local/bin:/usr/bin:/bin ORACLE_SID=CDB1 ORAENV_ASK=NO; . /usr/local/bin/oraenv > /dev/null
+
+# Who gets the mail: one or more addresses, separated by spaces. MAIL_FROM sets the sender (empty: the system default).
+MAIL_TO="dba-team@example.com"
+MAIL_FROM=
+
+# How the mail is sent: auto (Linux: mailx -a; AIX: a MIME message to sendmail, else uuencode through mailx), or mailx, sendmail, uuencode.
+# SENDMAIL: the sendmail binary when it is not on the PATH, /usr/sbin or /usr/lib.
+MAIL_METHOD=auto
+SENDMAIL=
+
+# The standby host, as ssh reaches it as this user without a password (ssh -o BatchMode=yes standby-host true must work). Empty: the primary only.
+STANDBY_HOST=standby-host.example.com
+# Where this directory (dgstallscripts) is on the standby
+STANDBY_DIR=/home/oracle/dgstallscripts
+# A file the standby sources before collect.sh: ssh runs no login profile, so ORACLE_SID, ORACLE_HOME and PATH must come from here
+STANDBY_ENV=/home/oracle/cdb1_stby.env
+# Where the standby bundles are written on the standby until they are copied over (relative = inside STANDBY_DIR). Removed after the copy.
+STANDBY_WORK=
+# Options for ssh and scp (both get them: give a port as -o Port=2222, since -p means something else to scp)
+SSH_OPTS="-o BatchMode=yes -o ConnectTimeout=20"
+
+# Extra options for collect.sh: on the standby (e.g. "-a /path/alert_CDB1S.log" when it is not where v$diag_info says), on the primary,
+# and for `collect.sh list` on the primary (e.g. "-u conn"). -N (no live network check) is always added to the collections.
+STANDBY_OPTS=
+PRIMARY_OPTS=
+LIST_OPTS=
+
+# Where the state, the bundles, the reports and the log are kept on the primary, and for how many days the bundles, reports and collect logs stay
+WORK_DIR=$HOME/dgr_monitor
+KEEP_DAYS=30
+
+# How far back each run looks for episodes. An episode is mailed once, by the first run after it settled; with hourly runs 6 hours leaves room for
+# missed runs. At least 3.
+LOOKBACK_HOURS=6
+
+# A report bigger than this (KB) is not attached: the mail says where it is
+MAX_ATTACH_KB=15000
